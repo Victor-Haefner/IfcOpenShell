@@ -19,15 +19,7 @@
 
 #include <vector>
 #include <algorithm>
-
-#include <boost/uuid/uuid.hpp>
-#include <boost/uuid/uuid_generators.hpp>
-#include <boost/uuid/uuid_io.hpp>
-#ifdef _WIN32
-#include <boost/winapi/bcrypt.hpp>
-#endif
-#include <boost/version.hpp>
-#include <boost/lexical_cast.hpp>
+#include <random>
 
 #include "../ifcparse/IfcGlobalId.h"
 #include "../ifcparse/IfcException.h"
@@ -35,6 +27,40 @@
 #include "../ifcparse/IfcLogger.h"
 
 static const char* chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_$";
+
+class UUIDGenerator {
+	public:
+    		UUIDGenerator() : rng(std::random_device{}()) {}
+
+		std::array<uint8_t, 16> operator()() {
+			std::array<uint8_t, 16> uuid;
+			for (auto &b : uuid) b = static_cast<uint8_t>(dist(rng));
+			uuid[6] = (uuid[6] & 0x0F) | 0x40; // Set version (4) -> random UUID
+			uuid[8] = (uuid[8] & 0x3F) | 0x80; // Set variant (RFC 4122)
+			return uuid;
+		}
+
+	private:
+		std::mt19937 rng;
+		std::uniform_int_distribution<int> dist{0, 255};
+};
+
+// A random number generator for the UUID
+static UUIDGenerator gen;
+
+static std::string uuid_to_string(const UUID& u) {
+    static const char* hex = "0123456789abcdef";
+    std::string out;
+    out.reserve(36);
+
+    for (size_t i = 0; i < u.size(); ++i) {
+        out.push_back(hex[u[i] >> 4]);
+        out.push_back(hex[u[i] & 0x0F]);
+        if (i == 3 || i == 5 || i == 7 || i == 9) out.push_back('-'); // RFC 4122 hyphens
+    }
+
+    return out;
+}
 
 // Converts an unsigned integer into a base64 string of length l
 std::string base64(unsigned v, int l) {
@@ -85,24 +111,17 @@ void expand(const std::string& s, std::vector<unsigned char>& v) {
 	}
 }
 
-// A random number generator for the UUID
-static boost::uuids::basic_random_generator<boost::mt19937> gen;
-
 IfcParse::IfcGlobalId::IfcGlobalId() {
 	uuid_data = gen();
 	std::vector<unsigned char> v(uuid_data.size());
 	std::copy(uuid_data.begin(), uuid_data.end(), v.begin());
 	string_data = compress(&v[0]);
-#if BOOST_VERSION < 104400
-	formatted_string = boost::lexical_cast<std::string>(uuid_data);
-#else
-	formatted_string = boost::uuids::to_string(uuid_data);
-#endif
+	formatted_string = uuid_to_string(uuid_data);
 
 #ifndef NDEBUG
 	std::vector<unsigned char> test_vector;
 	expand(string_data, test_vector);
-	boost::uuids::uuid test_uuid;
+	UUID test_uuid;
 	std::copy(test_vector.begin(), test_vector.end(), test_uuid.begin());
 	if (uuid_data != test_uuid) {
 		Logger::Message(Logger::LOG_ERROR, "Internal error generating GlobalId");
@@ -116,11 +135,7 @@ IfcParse::IfcGlobalId::IfcGlobalId(const std::string& s)
 	std::vector<unsigned char> v;
 	expand(string_data, v);
 	std::copy(v.begin(), v.end(), uuid_data.begin());
-#if BOOST_VERSION < 104400
-	formatted_string = boost::lexical_cast<std::string>(uuid_data);
-#else
-	formatted_string = boost::uuids::to_string(uuid_data);
-#endif
+	formatted_string = uuid_to_string(uuid_data);
 
 #ifndef NDEBUG
 	const std::string test_string = compress(&uuid_data.data[0]);
@@ -134,7 +149,7 @@ IfcParse::IfcGlobalId::operator const std::string&() const {
 	return string_data;
 }
 
-IfcParse::IfcGlobalId::operator const boost::uuids::uuid&() const {
+IfcParse::IfcGlobalId::operator const UUID&() const {
 	return uuid_data;
 }
 

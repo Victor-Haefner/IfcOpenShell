@@ -21,7 +21,10 @@
 #define IFCGLOBALID_H
 
 #include <string>
-#include <boost/uuid/uuid.hpp>
+#include <array>
+#include <cstdint>
+
+using UUID = std::array<std::uint8_t, 16>;
 
 #include "ifc_parse_api.h"
 
@@ -31,13 +34,13 @@ namespace IfcParse {
 	class IFC_PARSE_API IfcGlobalId {
 	private:
 		std::string string_data, formatted_string;
-		boost::uuids::uuid uuid_data;
+		UUID uuid_data;
 	public:
 		static const unsigned int length = 22;
 		IfcGlobalId();
 		IfcGlobalId(const std::string&);
 		operator const std::string&() const;
-		operator const boost::uuids::uuid&() const;
+		operator const UUID&() const;
 		const std::string& formatted() const;
 	};
 

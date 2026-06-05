@@ -38,8 +38,6 @@
 #include <IGESControl_Controller.hxx>
 #include <Standard_Version.hxx>
 
-#include <boost/program_options.hpp>
-
 #include <fstream>
 #include <sstream>
 #include <set>
@@ -49,10 +47,10 @@
 #include <vld.h>
 #endif
 
+using namespace std;
+
 const std::string DEFAULT_EXTENSION = "obj";
 const std::string TEMP_FILE_EXTENSION = ".tmp";
-
-namespace po = boost::program_options;
 
 void print_version()
 {
@@ -77,13 +75,6 @@ void print_usage(bool suggest_help = true)
     if (suggest_help) {
         std::cout << "\nRun 'IfcConvert --help' for more information.";
     }
-    std::cout << std::endl;
-}
-
-/// @todo Add help for single option
-void print_options(const po::options_description& options)
-{
-    std::cout << "\n" << options;
     std::cout << std::endl;
 }
 
@@ -119,7 +110,7 @@ void write_log(bool);
 IfcGeom::entity_filter entity_filter; // Entity filter is used always by default.
 IfcGeom::layer_filter layer_filter;
 const std::string NAME_ARG = "Name", GUID_ARG = "GlobalId", DESC_ARG = "Description", TAG_ARG = "Tag";
-boost::array<std::string, 4> supported_args = { { NAME_ARG, GUID_ARG, DESC_ARG, TAG_ARG } };
+std::array<std::string, 4> supported_args = { { NAME_ARG, GUID_ARG, DESC_ARG, TAG_ARG } };
 IfcGeom::string_arg_filter guid_filter(IfcSchema::Type::IfcRoot, 0); // IfcRoot.GlobalId
 // Note: skipping IfcRoot OwnerHistory, argument index 1
 IfcGeom::string_arg_filter name_filter(IfcSchema::Type::IfcRoot, 2); // IfcRoot.Name
@@ -145,86 +136,165 @@ struct exclusion_filter : public geom_filter { exclusion_filter() : geom_filter(
 struct exclusion_traverse_filter : public geom_filter { exclusion_traverse_filter() : geom_filter(false, true) {} };
 
 size_t read_filters_from_file(const std::string&, inclusion_filter&, inclusion_traverse_filter&, exclusion_filter&, exclusion_traverse_filter&);
-void parse_filter(geom_filter &, const std::vector<std::string>&);
+//void parse_filter(geom_filter &, const std::vector<std::string>&);
 std::vector<IfcGeom::filter_t> setup_filters(const std::vector<geom_filter>&, const std::string&);
 
 bool init_input_file(const std::string& filename, IfcParse::IfcFile& ifc_file, bool no_progress, bool mmap);
 
+struct Args {
+	struct Option {
+		int pos = -1;
+		string name;
+		string shortname;
+		string desc;
+		
+		bool expects_value = false;
+        	string value;
+		
+		Option(string n, string d = "", int p = -1) : desc(d), pos(p) {
+			auto cp = n.find(',');
+			if (cp != std::string::npos) {
+				name = n.substr(0, cp);
+				shortname = n.substr(cp + 1);
+			} else name = n;
+		}
+	};
+	
+	using OptionPtr = shared_ptr<Option>;
+
+    	map<string, OptionPtr> options;
+    	vector<string> positionals;
+    
+	Args() {}
+
+	void add_option(string name, string desc, int pos = -1) { 
+		auto opt = OptionPtr( new Option(name,desc) ); 
+		options[opt->name] = opt;
+		if (opt->shortname.size() > 0) options[opt->shortname] = opt;
+	}
+	
+	int count(string name) {
+		if (options[name]->value.size() > 0) return 1;
+		return 0;
+	}
+	
+	string get(string name) {
+		return options[name]->value;
+	}
+	
+	void print_options() {
+	    cout << endl;
+	    map<string, OptionPtr> opts;
+	    for (auto& o : options) opts[o.second->name] = o.second;
+	    for (auto& o : options) {
+	    	auto opt = o.second;
+	    	cout << opt->name;
+	    	if (opt->shortname.size() > 0) cout << "," << opt->shortname;
+	    	cout << endl << opt->desc << endl << endl;
+	    }
+	    cout << endl;
+	}
+	
+	void parse(int argc, char** argv) {
+		auto match_option = [&](const std::string& key) -> OptionPtr* {
+			auto it = options.find(key);
+			if (it != options.end()) return &it->second;
+			return nullptr;
+		};
+
+		for (int i = 1; i < argc; ++i) {
+			std::string arg = argv[i];
+
+			if (arg.size() > 1 && arg[0] == '-') {
+				std::string key = arg;
+
+				// strip "--"
+				if (arg.rfind("--", 0) == 0) key = arg.substr(2);
+				else key = arg.substr(1);
+
+				auto opt_ptr = match_option(key);
+				if (!opt_ptr || !*opt_ptr) continue;
+				auto& opt = **opt_ptr;
+
+				// assume: if next arg exists and is not option → value
+				if (i + 1 < argc) {
+					std::string next = argv[i + 1];
+
+					if (next.empty() || next[0] != '-') {
+						opt.value = next;
+						opt.expects_value = true;
+						++i;
+					} else opt.value = "true"; // flag
+				} else opt.value = "true";
+			}
+
+			else positionals.push_back(arg);
+		}
+	}
+};
+
 int main(int argc, char** argv)
 {
-	std::string log_format;
-    po::options_description generic_options("Command line options");
-	generic_options.add_options()
-		("help,h", "display usage information")
-		("version", "display version information")
-		("verbose,v", "more verbose log messages")
-		("quiet,q", "less status and progress output")
-		("yes,y", "answer 'yes' automatically to possible confirmation queries (e.g. overwriting an existing output file)")
-		("no-progress", "suppress possible progress bar type of prints that use carriage return")
-		("log-format", po::value<std::string>(&log_format), "log format: plain or json");
+	Args args;
+	
+	args.add_option("help,h", "display usage information");
+	args.add_option("version", "display version information");
+	args.add_option("verbose,v", "more verbose log messages");
+	args.add_option("quiet,q", "less status and progress output");
+	args.add_option("yes,y", "answer 'yes' automatically to possible confirmation queries (e.g. overwriting an existing output file)");
+	args.add_option("no-progress", "suppress possible progress bar type of prints that use carriage return");
+	args.add_option("log-format", "log format: plain or json");
 
-    po::options_description fileio_options;
-	fileio_options.add_options()
 #ifdef USE_MMAP
-		("mmap", "use memory-mapped file for input")
+	args.add_option("mmap", "use memory-mapped file for input");
 #endif
-		("input-file", po::value<std::string>(), "input IFC file")
-		("output-file", po::value<std::string>(), "output geometry file");
-		
+	args.add_option("input-file", "input IFC file");
+	args.add_option("output-file", "output geometry file");
 
-    double deflection_tolerance;
-    inclusion_filter include_filter;
-    inclusion_traverse_filter include_traverse_filter;
-    exclusion_filter exclude_filter;
-    exclusion_traverse_filter exclude_traverse_filter;
-	std::string filter_filename;
-
-    po::options_description geom_options("Geometry options");
-	geom_options.add_options()
-		("plan",
+	args.add_option("plan",
 			"Specifies whether to include curves in the output result. Typically "
-			"these are representations of type Plan or Axis. Excluded by default.")
-		("model",
+			"these are representations of type Plan or Axis. Excluded by default.");
+	args.add_option("model",
 			"Specifies whether to include surfaces and solids in the output result. "
 			"Typically these are representations of type Body or Facetation. "
-			"Included by default.")
-		("weld-vertices",
+			"Included by default.");
+	args.add_option("weld-vertices",
 			"Specifies whether vertices are welded, meaning that the coordinates "
 			"vector will only contain unique xyz-triplets. This results in a "
 			"manifold mesh which is useful for modelling applications, but might "
-			"result in unwanted shading artefacts in rendering applications.")
-		("use-world-coords", 
+			"result in unwanted shading artefacts in rendering applications.");
+	args.add_option("use-world-coords", 
 			"Specifies whether to apply the local placements of building elements "
 			"directly to the coordinates of the representation mesh rather than "
 			"to represent the local placement in the 4x3 matrix, which will in that "
-			"case be the identity matrix.")
-		("convert-back-units",
+			"case be the identity matrix.");
+	args.add_option("convert-back-units",
 			"Specifies whether to convert back geometrical output back to the "
 			"unit of measure in which it is defined in the IFC file. Default is "
-			"to use meters.")
-		("sew-shells", 
+			"to use meters.");
+	args.add_option("sew-shells", 
 			"Specifies whether to sew the faces of IfcConnectedFaceSets together. "
 			"This is a potentially time consuming operation, but guarantees a "
 			"consistent orientation of surface normals, even if the faces are not "
-			"properly oriented in the IFC file.")
+			"properly oriented in the IFC file.");
 #if OCC_VERSION_HEX < 0x60900
 		// In Open CASCADE version prior to 6.9.0 boolean operations with multiple
 		// arguments where not introduced yet and a work-around was implemented to
 		// subtract multiple openings as a single compound. This hack is obsolete
 		// for newer versions of Open CASCADE.
-		("merge-boolean-operands", 
+	args.add_option("merge-boolean-operands", 
 			"Specifies whether to merge all IfcOpeningElement operands into a single "
 			"operand before applying the subtraction operation. This may "
 			"introduce a performance improvement at the risk of failing, in "
-			"which case the subtraction is applied one-by-one.")
+			"which case the subtraction is applied one-by-one.");
 #endif
-		("disable-opening-subtractions", 
+	args.add_option("disable-opening-subtractions", 
 			"Specifies whether to disable the boolean subtraction of "
-			"IfcOpeningElement Representations from their RelatingElements.")
-		("enable-layerset-slicing", 
+			"IfcOpeningElement Representations from their RelatingElements.");
+	args.add_option("enable-layerset-slicing", 
 			"Specifies whether to enable the slicing of products according "
-			"to their associated IfcMaterialLayerSet.")
-        ("include", po::value<inclusion_filter>(&include_filter)->multitoken(),
+			"to their associated IfcMaterialLayerSet.");
+        args.add_option("include",
             "Specifies that the entities that match a specific filtering criteria are to be included in the geometrical output:\n"
             "1) 'entities': the following list of types should be included. SVG output defaults "
             "to IfcSpace to be included. The entity names are handled case-insensitively.\n"
@@ -234,149 +304,145 @@ int main(int argc, char** argv)
             "Currently supported arguments are GlobalId, Name, Description, and Tag.\n\n"
             "The values for 'layers' and 'arg' are handled case-sensitively (wildcards supported)."
             "--include and --exclude cannot be placed right before input file argument and "
-            "only single of each argument supported for now. See also --exclude.")
-        ("include+", po::value<inclusion_traverse_filter>(&include_traverse_filter)->multitoken(),
+            "only single of each argument supported for now. See also --exclude.");
+        args.add_option("include+",
             "Same as --include but applies filtering also to the decomposition and/or containment (IsDecomposedBy, "
             "HasOpenings, FillsVoid, ContainedInStructure) of the filtered entity, e.g. --include+=arg Name \"Level 1\" "
-            "includes entity with name \"Level 1\" and all of its children. See --include for more information. ")
-        ("exclude", po::value<exclusion_filter>(&exclude_filter)->multitoken(),
+            "includes entity with name \"Level 1\" and all of its children. See --include for more information. ");
+        args.add_option("exclude",
             "Specifies that the entities that match a specific filtering criteria are to be excluded in the geometrical output."
-            "See --include for syntax and more details. The default value is '--exclude=entities IfcOpeningElement IfcSpace'.")
-        ("exclude+", po::value<exclusion_traverse_filter>(&exclude_traverse_filter)->multitoken(),
+            "See --include for syntax and more details. The default value is '--exclude=entities IfcOpeningElement IfcSpace'.");
+        args.add_option("exclude+",
             "Same as --exclude but applies filtering also to the decomposition and/or containment "
-            "of the filtered entity. See --include+ for more details.")
-        ("no-normals",
+            "of the filtered entity. See --include+ for more details.");
+        args.add_option("no-normals",
             "Disables computation of normals. Saves time and file size and is useful "
             "in instances where you're going to recompute normals for the exported "
-            "model in other modelling application in any case.")
-        ("deflection-tolerance", po::value<double>(&deflection_tolerance)->default_value(1e-3),
-            "Sets the deflection tolerance of the mesher, 1e-3 by default if not specified.")
-        ("generate-uvs",
+            "model in other modelling application in any case.");
+        args.add_option("deflection-tolerance",
+            "Sets the deflection tolerance of the mesher, 1e-3 by default if not specified.");
+        args.add_option("generate-uvs",
             "Generates UVs (texture coordinates) by using simple box projection. Requires normals. "
-            "Not guaranteed to work properly if used with --weld-vertices.")
-        ("filter-file", po::value<std::string>(&filter_filename),
+            "Not guaranteed to work properly if used with --weld-vertices.");
+        args.add_option("filter-file",
             "Specifies a filter file that describes the used filtering criteria. Supported formats "
             "are '--include=arg GlobalId ...' and 'include arg GlobalId ...'. Spaces and tabs can be used as delimeters."
             "Multiple filters of same type with different values can be inserted on their own lines. "
             "See --include, --include+, --exclude, and --exclude+ for more details.");
-
-    std::string bounds, offset_str;
+	
 #ifdef HAVE_ICU
-    std::string unicode_mode;
-#endif
-    short precision;
-	double section_height;
-    po::options_description serializer_options("Serialization options");
-    serializer_options.add_options()
-#ifdef HAVE_ICU
-        ("unicode", po::value<std::string>(&unicode_mode),
+        args.add_option("unicode",
             "Specifies the Unicode handling behavior when parsing the IFC file. "
-            "Accepted values 'utf8' (the default) and 'escape'.")
+            "Accepted values 'utf8' (the default) and 'escape'.");
 #endif
-        ("bounds", po::value<std::string>(&bounds),
+        args.add_option("bounds",
             "Specifies the bounding rectangle, for example 512x512, to which the "
-            "output will be scaled. Only used when converting to SVG.")
-		("section-height", po::value<double>(&section_height),
-		    "Specifies the cut section height for SVG 2D geometry.")
-        ("use-element-names",
+            "output will be scaled. Only used when converting to SVG.");
+	args.add_option("section-height",
+		    "Specifies the cut section height for SVG 2D geometry.");
+        args.add_option("use-element-names",
             "Use entity names instead of unique IDs for naming elements upon serialization. "
-            "Applicable for OBJ, DAE, and SVG output.")
-        ("use-element-guids",
+            "Applicable for OBJ, DAE, and SVG output.");
+        args.add_option("use-element-guids",
             "Use entity GUIDs instead of unique IDs for naming elements upon serialization. "
-            "Applicable for OBJ, DAE, and SVG output.")
-        ("use-material-names",
+            "Applicable for OBJ, DAE, and SVG output.");
+        args.add_option("use-material-names",
             "Use material names instead of unique IDs for naming materials upon serialization. "
-            "Applicable for OBJ and DAE output.")
-		("use-element-types",
+            "Applicable for OBJ and DAE output.");
+	args.add_option("use-element-types",
 			"Use element types instead of unique IDs for naming elements upon serialization. "
-			"Applicable for DAE output.")
-		("use-element-hierarchy",
+			"Applicable for DAE output.");
+	args.add_option("use-element-hierarchy",
 			"Order the elements using their IfcBuildingStorey parent. "
-			"Applicable for DAE output.")
-        ("center-model",
+			"Applicable for DAE output.");
+        args.add_option("center-model",
             "Centers the elements upon serialization by applying the center point of "
-            "all placements as an offset. Applicable for OBJ and DAE output.")
-        ("model-offset", po::value<std::string>(&offset_str),
-            "Applies an arbitrary offset of form 'x;y;z' to all placements. Applicable for OBJ and DAE output.")
-		("site-local-placement",
+            "all placements as an offset. Applicable for OBJ and DAE output.");
+        args.add_option("model-offset",
+            "Applies an arbitrary offset of form 'x;y;z' to all placements. Applicable for OBJ and DAE output.");
+	args.add_option("site-local-placement",
 			"Place elements locally in the IfcSite coordinate system, instead of placing "
-			"them in the IFC global coords. Applicable for OBJ and DAE output.")
-		("building-local-placement",
-			"Similar to --site-local-placement, but placing elements in locally in the parent IfcBuilding coord system")
-        ("precision", po::value<short>(&precision)->default_value(SerializerSettings::DEFAULT_PRECISION),
+			"them in the IFC global coords. Applicable for OBJ and DAE output.");
+	args.add_option("building-local-placement",
+			"Similar to --site-local-placement, but placing elements in locally in the parent IfcBuilding coord system");
+        args.add_option("precision",
             "Sets the precision to be used to format floating-point values, 15 by default. "
             "Use a negative value to use the system's default precision (should be 6 typically). "
             "Applicable for OBJ and DAE output. For DAE output, value >= 15 means that up to 16 decimals are used, "
             " and any other value means that 6 or 7 decimals are used.");
 
-    po::options_description cmdline_options;
-	cmdline_options.add(generic_options).add(fileio_options).add(geom_options).add(serializer_options);
+	args.add_option("input-file", "", 1);
+	args.add_option("output-file", "", 1);
 
-    po::positional_options_description positional_options;
-	positional_options.add("input-file", 1);
-	positional_options.add("output-file", 1);
-
-    po::variables_map vmap;
-    try {
-        po::store(po::command_line_parser(argc, argv).
-            options(cmdline_options).positional(positional_options).run(), vmap);
-    } catch (const po::unknown_option& e) {
-        std::cerr << "[Error] Unknown option '" << e.get_option_name() << "'\n\n";
-        print_usage();
-        return EXIT_FAILURE;
-    } catch (const po::error_with_option_name& e) {
-        std::cerr << "[Error] Invalid usage of '" << e.get_option_name() << "': " << e.what() << "\n\n";
-        return EXIT_FAILURE;
-    } catch (const std::exception& e) {
-        std::cerr << "[Error] " << e.what() << "\n\n";
-        print_usage();
-        return EXIT_FAILURE;
-    } catch (...) {
+	try {
+		args.parse(argc, argv);
+	} catch (const std::exception& e) {
+		std::cerr << "[Error] " << e.what() << "\n\n";
+		print_usage();
+		return EXIT_FAILURE;
+	} catch (...) {
 		std::cerr << "[Error] Unknown error parsing command line options\n\n";
-        print_usage();
-        return EXIT_FAILURE;
-    }
+		print_usage();
+		return EXIT_FAILURE;
+	}
 
-    po::notify(vmap);
 
-	const bool mmap = vmap.count("mmap") != 0;
-	const bool verbose = vmap.count("verbose") != 0;
-	const bool no_progress = vmap.count("no-progress") != 0;
-	const bool quiet = vmap.count("quiet") != 0;
-	const bool weld_vertices = vmap.count("weld-vertices") != 0;
-	const bool use_world_coords = vmap.count("use-world-coords") != 0;
-	const bool convert_back_units = vmap.count("convert-back-units") != 0;
-	const bool sew_shells = vmap.count("sew-shells") != 0;
-#if OCC_VERSION_HEX < 0x60900
-	const bool merge_boolean_operands = vmap.count("merge-boolean-operands") != 0;
+
+	std::string log_format;
+
+	double deflection_tolerance;
+	inclusion_filter include_filter;
+	inclusion_traverse_filter include_traverse_filter;
+	exclusion_filter exclude_filter;
+	exclusion_traverse_filter exclude_traverse_filter;
+	std::string filter_filename;
+	
+	std::string bounds, offset_str;
+#ifdef HAVE_ICU
+	std::string unicode_mode;
 #endif
-	const bool disable_opening_subtractions = vmap.count("disable-opening-subtractions") != 0;
-	const bool include_plan = vmap.count("plan") != 0;
-	const bool include_model = vmap.count("model") != 0 || (!include_plan);
-	const bool enable_layerset_slicing = vmap.count("enable-layerset-slicing") != 0;
-	const bool use_element_names = vmap.count("use-element-names") != 0;
-	const bool use_element_guids = vmap.count("use-element-guids") != 0;
-	const bool use_material_names = vmap.count("use-material-names") != 0;
-	const bool use_element_types = vmap.count("use-element-types") != 0;
-	const bool use_element_hierarchy = vmap.count("use-element-hierarchy") != 0;
-	const bool no_normals = vmap.count("no-normals") != 0;
-	const bool center_model = vmap.count("center-model") != 0;
-	const bool model_offset = vmap.count("model-offset") != 0;
-	const bool site_local_placement = vmap.count("site-local-placement") != 0;
-	const bool building_local_placement = vmap.count("building-local-placement") != 0;
-	const bool generate_uvs = vmap.count("generate-uvs") != 0;
+	short precision = SerializerSettings::DEFAULT_PRECISION;
+	double section_height;
 
-	if (!quiet || vmap.count("version")) {
+
+	const bool mmap = args.count("mmap") != 0;
+	const bool verbose = args.count("verbose") != 0;
+	const bool no_progress = args.count("no-progress") != 0;
+	const bool quiet = args.count("quiet") != 0;
+	const bool weld_vertices = args.count("weld-vertices") != 0;
+	const bool use_world_coords = args.count("use-world-coords") != 0;
+	const bool convert_back_units = args.count("convert-back-units") != 0;
+	const bool sew_shells = args.count("sew-shells") != 0;
+#if OCC_VERSION_HEX < 0x60900
+	const bool merge_boolean_operands = args.count("merge-boolean-operands") != 0;
+#endif
+	const bool disable_opening_subtractions = args.count("disable-opening-subtractions") != 0;
+	const bool include_plan = args.count("plan") != 0;
+	const bool include_model = args.count("model") != 0 || (!include_plan);
+	const bool enable_layerset_slicing = args.count("enable-layerset-slicing") != 0;
+	const bool use_element_names = args.count("use-element-names") != 0;
+	const bool use_element_guids = args.count("use-element-guids") != 0;
+	const bool use_material_names = args.count("use-material-names") != 0;
+	const bool use_element_types = args.count("use-element-types") != 0;
+	const bool use_element_hierarchy = args.count("use-element-hierarchy") != 0;
+	const bool no_normals = args.count("no-normals") != 0;
+	const bool center_model = args.count("center-model") != 0;
+	const bool model_offset = args.count("model-offset") != 0;
+	const bool site_local_placement = args.count("site-local-placement") != 0;
+	const bool building_local_placement = args.count("building-local-placement") != 0;
+	const bool generate_uvs = args.count("generate-uvs") != 0;
+
+	if (!quiet || args.count("version")) {
 		print_version();
 	}
 
-    if (vmap.count("version")) {
+    if (args.count("version")) {
         return EXIT_SUCCESS;
-    } else if (vmap.count("help")) {
+    } else if (args.count("help")) {
         print_usage(false);
-        print_options(generic_options.add(geom_options).add(serializer_options));
+        args.print_options();
         return EXIT_SUCCESS;
-    } else if (!vmap.count("input-file")) {
+    } else if (!args.count("input-file")) {
         std::cerr << "[Error] Input file not specified" << std::endl;
         print_usage();
         return EXIT_FAILURE;
@@ -390,7 +456,7 @@ int main(int argc, char** argv)
             IfcParse::IfcCharacterDecoder::mode = IfcParse::IfcCharacterDecoder::JSON;
         } else {
             std::cerr << "[Error] Invalid value for --unicode" << std::endl;
-            print_options(serializer_options);
+            args.print_options();
             return 1;
         }
     }
@@ -398,19 +464,19 @@ int main(int argc, char** argv)
 
 	boost::optional<double> bounding_width;
 	boost::optional<double> bounding_height;
-	if (vmap.count("bounds") == 1) {
+	if (args.count("bounds") == 1) {
 		int w, h;
 		if (sscanf(bounds.c_str(), "%ux%u", &w, &h) == 2 && w > 0 && h > 0) {
 			bounding_width = w;
 			bounding_height = h;
 		} else {
 			std::cerr << "[Error] Invalid use of --bounds" << std::endl;
-            print_options(serializer_options);
+            args.print_options();
 			return EXIT_FAILURE;
 		}
 	}
 
-	const std::string input_filename = vmap["input-file"].as<std::string>();
+	const std::string input_filename = args.get("input-file");
     if (!file_exists(input_filename)) {
         std::cerr << "[Error] Input file '" << input_filename << "' does not exist" << std::endl;
         return EXIT_FAILURE;
@@ -418,8 +484,8 @@ int main(int argc, char** argv)
 
 	// If no output filename is specified a Wavefront OBJ file will be output
 	// to maintain backwards compatibility with the obsolete IfcObj executable.
-	const std::string output_filename = vmap.count("output-file") == 1 
-		? vmap["output-file"].as<std::string>()
+	const std::string output_filename = args.count("output-file") == 1 
+		? args.get("output-file")
 		: change_extension(input_filename, DEFAULT_EXTENSION);
 	
 	if (output_filename.size() < 5) {
@@ -428,7 +494,7 @@ int main(int argc, char** argv)
 		return EXIT_FAILURE;
 	}
 
-    if (file_exists(output_filename) && !vmap.count("yes")) {
+    if (file_exists(output_filename) && !args.count("yes")) {
         std::string answer;
         std::cout << "A file '" << output_filename << "' already exists. Overwrite the existing file?" << std::endl;
         std::cin >> answer;
@@ -445,7 +511,7 @@ int main(int argc, char** argv)
     Logger::SetOutput(&std::cout, &log_stream);
     Logger::Verbosity(verbose ? Logger::LOG_NOTICE : Logger::LOG_ERROR);
 
-	if (vmap.count("log-format") == 1) {
+	if (args.count("log-format") == 1) {
 		boost::to_lower(log_format);
 		if (log_format == "plain") {
 			Logger::OutputFormat(Logger::FMT_PLAIN);
@@ -559,7 +625,7 @@ int main(int argc, char** argv)
 	} else if (output_extension == ".svg") {
 		settings.set(IfcGeom::IteratorSettings::DISABLE_TRIANGULATION, true);
 		serializer = new SvgSerializer(output_temp_filename, settings);
-		if (vmap.count("section-height") != 0) {
+		if (args.count("section-height") != 0) {
 			Logger::Notice("Overriding section height");
 			static_cast<SvgSerializer*>(serializer)->setSectionHeight(section_height);
 		}
@@ -653,7 +719,7 @@ int main(int argc, char** argv)
                 std::cerr << "[Error] Invalid use of --model-offset\n";
                 delete serializer;
                 std::remove(output_temp_filename.c_str()); /**< @todo Windows Unicode support */
-                print_options(serializer_options);
+                args.print_options();
                 return EXIT_FAILURE;
             }
         }
@@ -782,7 +848,7 @@ bool init_input_file(const std::string &filename, IfcParse::IfcFile &ifc_file, b
     return true;
 }
 
-bool append_filter(const std::string& type, const std::vector<std::string>& values, geom_filter& filter)
+/*bool append_filter(const std::string& type, const std::vector<std::string>& values, geom_filter& filter)
 {
     geom_filter temp;
     parse_filter(temp, values);
@@ -795,7 +861,7 @@ bool append_filter(const std::string& type, const std::vector<std::string>& valu
     filter.values.insert(temp.values.begin(), temp.values.end());
     filter.arg = temp.arg;
     return true;
-}
+}*/
 
 size_t read_filters_from_file(
     const std::string& filename,
@@ -836,11 +902,11 @@ size_t read_filters_from_file(
         }
 
         try {
-            if (type == "include") { if (append_filter("include", values, include_filter)) { ++num_filters; } }
+            /*if (type == "include") { if (append_filter("include", values, include_filter)) { ++num_filters; } }
             else if (type == "include+") { if (append_filter("include+", values, include_traverse_filter)) { ++num_filters; } }
             else if (type == "exclude") { if (append_filter("exclude", values, exclude_filter)) { ++num_filters; } }
             else if (type == "exclude+") { if (append_filter("exclude+", values, exclude_traverse_filter)) { ++num_filters; } }
-            else {
+            else*/ {
                 std::cerr << "[Error] Invalid filtering type at line " + boost::lexical_cast<std::string>(line_number) + "\n";
                 return 0;
             }
@@ -852,7 +918,7 @@ size_t read_filters_from_file(
     return num_filters;
 }
 
-void parse_filter(geom_filter &filter, const std::vector<std::string>& values)
+/*void parse_filter(geom_filter &filter, const std::vector<std::string>& values)
 {
     if (values.size() == 0) {
         throw po::validation_error(po::validation_error::at_least_one_value_required);
@@ -905,7 +971,7 @@ void validate(boost::any& v, const std::vector<std::string>& values, exclusion_t
     exclusion_traverse_filter filter;
     parse_filter(filter, values);
     v = filter;
-}
+}*/
 
 
 /// @todo Clean up this filter initialization code further.
